@@ -1,0 +1,1413 @@
+<!DOCTYPE html>
+<html lang="de">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1">
+<meta name="theme-color" content="#1B2230">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<title>Trainingslog</title>
+<link href="https://fonts.googleapis.com/css2?family=Barlow+Condensed:wght@600;700&family=Inter:wght@400;600;700&display=swap" rel="stylesheet">
+<script src="https://unpkg.com/react@18/umd/react.production.min.js"></script>
+<script src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js"></script>
+<script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+<style>
+  * { box-sizing: border-box; }
+  body { margin: 0; background: #1B2230; }
+  input:focus, button:focus, select:focus, textarea:focus { outline: 2px solid #FFB02066; outline-offset: 1px; }
+</style>
+</head>
+<body>
+<div id="root"></div>
+<script type="text/babel" data-presets="react">
+const { useState, useEffect, useMemo, useRef } = React;
+
+/* ============================================================
+   TRAININGSLOG — eigenständige Web-App (GitHub-Pages-Version)
+   Speicherung: localStorage im Browser dieses Geräts.
+   Backup/Umzug: Export & Import im Plan-Tab (JSON).
+   ============================================================ */
+
+const STORAGE_KEY = "trainlog:v1";
+
+/* localStorage im selben Stil wie zuvor window.storage —
+   dadurch bleibt der restliche Code unverändert (Adapter-Prinzip) */
+const storageApi = {
+  async get(key) {
+    const v = window.localStorage.getItem(key);
+    if (v === null) throw new Error("missing");
+    return { value: v };
+  },
+  async set(key, value) {
+    window.localStorage.setItem(key, value);
+  },
+};
+
+/* ---------- GitHub-Sync ----------
+   Konzept: Ein privates GitHub-Repo dient als "Cloud-Datenbank".
+   Die App liest/schreibt dort eine Datei data.json über die GitHub-REST-API.
+   Der "sha"-Wert ist GitHubs Versionskennung der Datei — er funktioniert wie
+   Optimistic Locking in Datenbanken: Schreiben geht nur mit der aktuellen
+   Version; ist sie veraltet, wird neu geladen und erneut versucht.        */
+const SYNC_KEY = "trainlog:sync";
+
+function loadSyncCfg() {
+  try {
+    const v = window.localStorage.getItem(SYNC_KEY);
+    return v ? JSON.parse(v) : null;
+  } catch { return null; }
+}
+function saveSyncCfg(cfg) {
+  try {
+    if (cfg) window.localStorage.setItem(SYNC_KEY, JSON.stringify(cfg));
+    else window.localStorage.removeItem(SYNC_KEY);
+  } catch {}
+}
+
+const GH_API = "https://api.github.com";
+const ghHeaders = (cfg) => ({
+  Authorization: "Bearer " + cfg.token,
+  Accept: "application/vnd.github+json",
+  "Content-Type": "application/json",
+});
+// Base64 mit Umlaut-Unterstützung (btoa allein kann kein UTF-8)
+const b64encode = (str) => btoa(unescape(encodeURIComponent(str)));
+const b64decode = (b) => decodeURIComponent(escape(atob(b.replace(/\s/g, ""))));
+
+async function ghGet(cfg) {
+  const r = await fetch(GH_API + "/repos/" + cfg.repo + "/contents/data.json",
+    { headers: ghHeaders(cfg) });
+  if (r.status === 404) return { notFound: true };
+  if (!r.ok) throw new Error("GitHub " + r.status);
+  const j = await r.json();
+  return { sha: j.sha, data: JSON.parse(b64decode(j.content)) };
+}
+
+async function ghPut(cfg, dataObj, sha) {
+  const body = {
+    message: "Trainingslog Sync " + new Date().toISOString(),
+    content: b64encode(JSON.stringify(dataObj)),
+  };
+  if (sha) body.sha = sha;
+  const r = await fetch(GH_API + "/repos/" + cfg.repo + "/contents/data.json",
+    { method: "PUT", headers: ghHeaders(cfg), body: JSON.stringify(body) });
+  if (!r.ok) throw new Error("GitHub " + r.status);
+  const j = await r.json();
+  return j.content.sha;
+}
+
+/* ---------- Design-Tokens ---------- */
+const T = {
+  bg: "#1B2230",
+  panel: "#232C3D",
+  panelSoft: "#2B3548",
+  line: "#39465E",
+  text: "#EDF1F7",
+  dim: "#93A1B8",
+  ok: "#FFB020",
+  uk: "#4FC3F7",
+  vb: "#9BE29B",
+  jog: "#C9A0F5",
+  good: "#5FD68A",
+  warn: "#FF7A6B",
+  display: "'Barlow Condensed', 'Arial Narrow', sans-serif",
+  body: "'Inter', system-ui, sans-serif",
+};
+
+const uid = () => Math.random().toString(36).slice(2, 9);
+
+/* ---------- Standard-Vorlagen ---------- */
+const DEFAULT_DATA = {
+  templates: {
+    OK_A: [
+      { id: "a1", name: "Bankdrücken", sets: 3, reps: "8", rir: "2" },
+      { id: "a2", name: "Rudern zur Brust am Kabelturm", sets: 3, reps: "8", rir: "1-2" },
+      { id: "a3", name: "Schrägbank Multipresse", sets: 3, reps: "8-10", rir: "2" },
+      { id: "a4", name: "Latzug", sets: 3, reps: "8", rir: "1-2" },
+      { id: "a5", name: "Seitheben", sets: 4, reps: "10-15", rir: "0" },
+      { id: "a6", name: "Bizepsmaschine", sets: 3, reps: "10-12", rir: "1" },
+      { id: "a7", name: "Trizeps überkopf", sets: 3, reps: "8-10", rir: "1" },
+    ],
+    OK_B: [
+      { id: "b1", name: "Militarypress LH", sets: 3, reps: "8", rir: "2" },
+      { id: "b2", name: "Rudern zur Brust an der Maschine", sets: 3, reps: "12-15", rir: "1" },
+      { id: "b3", name: "Flys am Kabelturm", sets: 3, reps: "10-12", rir: "0-1" },
+      { id: "b4", name: "Überzüge am Kabelturm", sets: 3, reps: "12-15", rir: "1" },
+      { id: "b5", name: "Hintere Schulter (Reverse Flys)", sets: 4, reps: "12-20", rir: "0" },
+      { id: "b6", name: "Bizeps Curls SZ", sets: 3, reps: "10-12", rir: "1" },
+      { id: "b7", name: "Trizeps Hebel", sets: 2, reps: "10-12", rir: "0" },
+    ],
+    UK: [
+      { id: "u1", name: "Kniebeuge", sets: 3, reps: "8", rir: "2" },
+      { id: "u2", name: "Beinpresse", sets: 3, reps: "10", rir: "2" },
+      { id: "u3", name: "Rumänisches Kreuzheben", sets: 3, reps: "8-10", rir: "2" },
+      { id: "u4", name: "Beinbeuger", sets: 4, reps: "8-10", rir: "1" },
+      { id: "u5", name: "Beinstrecker", sets: 3, reps: "10-12", rir: "1" },
+      { id: "u6", name: "Adduktor", sets: 3, reps: "8", rir: "2" },
+      { id: "u7", name: "Waden", sets: 4, reps: "8-12", rir: "0" },
+    ],
+  },
+  workouts: [],
+  weights: [],
+  kcals: [],
+  deloads: [],
+  settings: { goalMin: 0.1, goalMax: 0.25, goalLabel: "Lean Bulk" },
+};
+
+/* ---------- Migration ---------- */
+function migrate(raw) {
+  if (!raw) return DEFAULT_DATA;
+  const d = {
+    ...DEFAULT_DATA,
+    ...raw,
+    settings: { ...DEFAULT_DATA.settings, ...(raw.settings || {}) },
+  };
+  d.kcals = raw.kcals || [];
+  d.deloads = raw.deloads || [];
+  let t = raw.templates || {};
+  if (t.OK && !t.OK_A) {
+    t = { OK_A: t.OK, OK_B: DEFAULT_DATA.templates.OK_B, UK: t.UK };
+  }
+  d.templates = {
+    OK_A: t.OK_A || DEFAULT_DATA.templates.OK_A,
+    OK_B: t.OK_B || DEFAULT_DATA.templates.OK_B,
+    UK: t.UK || DEFAULT_DATA.templates.UK,
+  };
+  if (!d.templates.UK.some((e) => /kreuzheben/i.test(e.name))) {
+    d.templates.UK = [...d.templates.UK,
+      { id: uid(), name: "Rumänisches Kreuzheben", sets: 3, reps: "8-10", rir: "2" }];
+  }
+  d.workouts = (raw.workouts || []).map((w) =>
+    w.type === "OK" ? { ...w, type: "OK_A" } : w
+  );
+  return d;
+}
+
+/* ---------- Hilfsfunktionen ---------- */
+const todayStr = () => new Date().toISOString().slice(0, 10);
+const fmtDate = (d) => {
+  const [y, m, day] = d.split("-");
+  return `${day}.${m}.${y.slice(2)}`;
+};
+const daysBetween = (a, b) => Math.round((new Date(b) - new Date(a)) / 86400000);
+const est1RM = (w, r) => (r > 0 ? w * (1 + r / 30) : w);
+
+const CARDIO = ["Volleyball", "Joggen"];
+const isStrength = (t) => !CARDIO.includes(t);
+const CYCLE = ["OK_A", "UK", "OK_B"];
+const typeLabel = (t) =>
+  t === "OK_A" ? "Oberkörper A" : t === "OK_B" ? "Oberkörper B" :
+  t === "UK" ? "Unterkörper" : t;
+const shortLabel = (t) =>
+  t === "OK_A" ? "OK A" : t === "OK_B" ? "OK B" : t === "UK" ? "UK" : t;
+const typeColor = (t) =>
+  t === "UK" ? T.uk : t === "Volleyball" ? T.vb : t === "Joggen" ? T.jog : T.ok;
+
+function trendSeries(entries, valueKey) {
+  const sorted = [...entries].sort((a, b) => a.date.localeCompare(b.date));
+  return sorted.map((entry) => {
+    const win = sorted.filter(
+      (e) => daysBetween(e.date, entry.date) >= 0 && daysBetween(e.date, entry.date) < 7
+    );
+    const trend = win.reduce((s, e) => s + e[valueKey], 0) / win.length;
+    return { date: entry.date, value: entry[valueKey], trend: Math.round(trend * 100) / 100 };
+  });
+}
+
+function weeklyRate(series) {
+  if (series.length < 2) return null;
+  const last = series[series.length - 1];
+  const ref = [...series].reverse().find((p) => daysBetween(p.date, last.date) >= 5);
+  if (!ref) return null;
+  const d = daysBetween(ref.date, last.date);
+  const pct = ((last.trend - ref.trend) / ref.trend) * 100 * (7 / d);
+  return { pct: Math.round(pct * 100) / 100, days: d, trendKg: last.trend };
+}
+
+function nextSessionType(workouts) {
+  const n = workouts.filter((w) => isStrength(w.type)).length;
+  return CYCLE[n % 3];
+}
+
+function lastPerformance(workouts, exName) {
+  for (let i = workouts.length - 1; i >= 0; i--) {
+    const e = (workouts[i].entries || []).find((x) => x.name === exName);
+    if (e && e.sets.some((s) => s.w || s.r)) return { date: workouts[i].date, sets: e.sets };
+  }
+  return null;
+}
+
+const addDays = (dateStr, n) => {
+  const d = new Date(dateStr);
+  d.setDate(d.getDate() + n);
+  return d.toISOString().slice(0, 10);
+};
+
+function activeDeload(deloads) {
+  const t = todayStr();
+  return (deloads || []).find((d) => d.start <= t && t <= d.end) || null;
+}
+
+function fatigueStatus(workouts, deloads) {
+  const rated = workouts.filter(
+    (w) => isStrength(w.type) && w.fatigue !== "" && w.fatigue != null
+  );
+  const last3 = rated.slice(-3);
+  const avg = (arr, k) => {
+    const v = arr.filter((w) => w[k] !== "" && w[k] != null);
+    return v.length ? Math.round((v.reduce((s, w) => s + +w[k], 0) / v.length) * 10) / 10 : null;
+  };
+  const avgF = avg(last3, "fatigue");
+  const avgS = avg(last3, "soreness");
+  const lastEnd = (deloads || []).map((d) => d.end).sort().pop();
+  const anchor = lastEnd || (workouts[0] && workouts[0].date);
+  const weeks = anchor ? Math.floor(daysBetween(anchor, todayStr()) / 7) : 0;
+  let level = "green";
+  if ((avgF != null && avgF >= 7) ||
+      (avgF != null && avgS != null && avgF >= 6 && avgS >= 7) ||
+      weeks >= 8) level = "red";
+  else if ((avgF != null && avgF >= 5.5) || weeks >= 6) level = "yellow";
+  return { avgF, avgS, weeks, level, n: last3.length };
+}
+
+/* ---------- Eigener SVG-Linienchart (ersetzt die Chart-Bibliothek) ----------
+   Lernpunkt: Ein Chart ist nur Mathematik + SVG. Zwei Umrechnungsfunktionen
+   bilden Datenwerte auf Pixelkoordinaten ab, der Rest ist Zeichnen.        */
+function MiniChart({ labels, lines, yDomain, refY, refLabel, height = 190 }) {
+  const W = 420, H = height, padL = 38, padR = 10, padT = 10, padB = 22;
+  const vals = lines.flatMap((l) => l.values.filter((v) => v != null));
+  if (!vals.length) return null;
+
+  let yMin = yDomain ? yDomain[0] : Math.min(...vals);
+  let yMax = yDomain ? yDomain[1] : Math.max(...vals);
+  if (!yDomain) {
+    const pad = (yMax - yMin || 1) * 0.12;
+    yMin -= pad; yMax += pad;
+  }
+  if (yMin === yMax) { yMin -= 1; yMax += 1; }
+
+  const n = labels.length;
+  const x = (i) => padL + (n <= 1 ? (W - padL - padR) / 2 : (i * (W - padL - padR)) / (n - 1));
+  const y = (v) => padT + (H - padT - padB) * (1 - (v - yMin) / (yMax - yMin));
+
+  const pathFor = (values) => {
+    let d = "", started = false;
+    values.forEach((v, i) => {
+      if (v == null) return;
+      d += (started ? "L" : "M") + x(i).toFixed(1) + "," + y(v).toFixed(1) + " ";
+      started = true;
+    });
+    return d;
+  };
+
+  const ticks = [0, 1, 2, 3, 4].map((i) => yMin + ((yMax - yMin) * i) / 4);
+  const xLabelIdx = n <= 4 ? labels.map((_, i) => i) : [0, Math.floor((n - 1) / 2), n - 1];
+  const lastVal = (values) => {
+    for (let i = values.length - 1; i >= 0; i--) if (values[i] != null) return values[i];
+    return null;
+  };
+
+  return (
+    <div>
+      <svg viewBox={"0 0 " + W + " " + H} style={{ width: "100%", display: "block" }}>
+        {ticks.map((t, i) => (
+          <g key={i}>
+            <line x1={padL} x2={W - padR} y1={y(t)} y2={y(t)} stroke={T.line} strokeDasharray="3 3" strokeWidth="0.7" />
+            <text x={padL - 5} y={y(t) + 3.5} fill={T.dim} fontSize="10" textAnchor="end" fontFamily={T.body}>
+              {Math.round(t * 10) / 10}
+            </text>
+          </g>
+        ))}
+        {refY != null && refY >= yMin && refY <= yMax && (
+          <g>
+            <line x1={padL} x2={W - padR} y1={y(refY)} y2={y(refY)} stroke={T.warn} strokeDasharray="5 4" strokeWidth="1.2" />
+            {refLabel && (
+              <text x={W - padR - 3} y={y(refY) - 4} fill={T.warn} fontSize="10" textAnchor="end" fontFamily={T.body}>
+                {refLabel}
+              </text>
+            )}
+          </g>
+        )}
+        {xLabelIdx.map((i) => (
+          <text key={i} x={x(i)} y={H - 6} fill={T.dim} fontSize="10"
+            textAnchor={i === 0 ? "start" : i === n - 1 ? "end" : "middle"} fontFamily={T.body}>
+            {labels[i]}
+          </text>
+        ))}
+        {lines.map((l, li) => (
+          <g key={li}>
+            <path d={pathFor(l.values)} fill="none" stroke={l.color}
+              strokeWidth={l.width || 2} strokeLinejoin="round" strokeLinecap="round" />
+            {l.dots !== false && l.values.map((v, i) =>
+              v == null ? null : <circle key={i} cx={x(i)} cy={y(v)} r="2.6" fill={l.color} />
+            )}
+          </g>
+        ))}
+      </svg>
+      <div style={{ display: "flex", gap: 14, flexWrap: "wrap", marginTop: 6 }}>
+        {lines.map((l, i) => (
+          <span key={i} style={{ fontSize: 12, color: T.dim, display: "flex", alignItems: "center", gap: 5 }}>
+            <span style={{ width: 10, height: 3, background: l.color, borderRadius: 2, display: "inline-block" }} />
+            {l.name}{lastVal(l.values) != null ? " (" + lastVal(l.values) + ")" : ""}
+          </span>
+        ))}
+      </div>
+    </div>
+  );
+}
+
+/* ---------- UI-Bausteine ---------- */
+function Pill({ color, children }) {
+  return (
+    <span style={{
+      background: color + "22", color, border: "1px solid " + color + "55",
+      borderRadius: 999, padding: "2px 10px", fontSize: 12, fontWeight: 600,
+      fontFamily: T.body, letterSpacing: 0.3, whiteSpace: "nowrap",
+    }}>{children}</span>
+  );
+}
+
+function Card({ children, style }) {
+  return (
+    <div style={{
+      background: T.panel, border: "1px solid " + T.line, borderRadius: 14,
+      padding: 14, marginBottom: 12, ...style,
+    }}>{children}</div>
+  );
+}
+
+function NumInput({ value, onChange, placeholder, width = 64 }) {
+  return (
+    <input type="number" inputMode="decimal" value={value} placeholder={placeholder}
+      onChange={(e) => onChange(e.target.value)}
+      style={{
+        width, background: T.panelSoft, color: T.text, border: "1px solid " + T.line,
+        borderRadius: 8, padding: "8px 6px", fontSize: 15, textAlign: "center",
+        fontFamily: T.body,
+      }} />
+  );
+}
+
+function Btn({ onClick, children, color = T.ok, ghost, style, small }) {
+  return (
+    <button onClick={onClick} style={{
+      background: ghost ? "transparent" : color,
+      color: ghost ? color : "#141922",
+      border: ghost ? "1px solid " + color + "66" : "none",
+      borderRadius: 10, padding: small ? "6px 10px" : "11px 16px",
+      fontSize: small ? 13 : 15, fontWeight: 700, cursor: "pointer",
+      fontFamily: T.body, ...style,
+    }}>{children}</button>
+  );
+}
+
+/* ============================================================
+   HAUPTKOMPONENTE
+   ============================================================ */
+function TrainingsApp() {
+  const [data, setData] = useState(null);
+  const [tab, setTab] = useState("training");
+  const [active, setActive] = useState(null);
+  const [saveState, setSaveState] = useState("");
+  const [storageOk, setStorageOk] = useState(null);
+  const [syncCfg, setSyncCfg] = useState(loadSyncCfg());
+  const [syncMsg, setSyncMsg] = useState("");
+  const remoteShaRef = useRef(null);
+
+  function flashSync(m) {
+    setSyncMsg(m);
+    setTimeout(() => setSyncMsg(""), 3000);
+  }
+
+  /* Abgleich lokal <-> GitHub: der neuere Stand (updatedAt) gewinnt */
+  async function reconcile(cfg, local) {
+    const remote = await ghGet(cfg);
+    if (remote.notFound) {
+      const sha = await ghPut(cfg, local, null);
+      return { local, sha, msg: "Sync eingerichtet ✓" };
+    }
+    const rT = (remote.data && remote.data.updatedAt) || "";
+    const lT = local.updatedAt || "";
+    if (rT > lT) {
+      const merged = migrate(remote.data);
+      await storageApi.set(STORAGE_KEY, JSON.stringify(merged));
+      return { local: merged, sha: remote.sha, msg: "Cloud-Stand geladen ✓" };
+    }
+    if (lT > rT) {
+      const sha = await ghPut(cfg, local, remote.sha);
+      return { local, sha, msg: "Hochgeladen ✓" };
+    }
+    return { local, sha: remote.sha, msg: "Synchron ✓" };
+  }
+
+  async function runSync(cfg, current) {
+    if (!cfg || !current) return;
+    try {
+      const r = await reconcile(cfg, current);
+      remoteShaRef.current = r.sha;
+      if (r.local !== current) setData(r.local);
+      flashSync(r.msg);
+    } catch (e) {
+      flashSync("Sync-Fehler — Repo/Token prüfen");
+    }
+  }
+
+  function handleSaveCfg(cfg) {
+    saveSyncCfg(cfg);
+    setSyncCfg(cfg);
+    if (data) runSync(cfg, data);
+  }
+  function handleClearCfg() {
+    saveSyncCfg(null);
+    setSyncCfg(null);
+    flashSync("Sync getrennt");
+  }
+
+  useEffect(() => {
+    (async () => {
+      let local = null;
+      try {
+        const res = await storageApi.get(STORAGE_KEY);
+        local = migrate(JSON.parse(res.value));
+        setStorageOk(true);
+      } catch {
+        try {
+          await storageApi.set(STORAGE_KEY, JSON.stringify(DEFAULT_DATA));
+          setStorageOk(true);
+        } catch {
+          setStorageOk(false);
+        }
+        local = DEFAULT_DATA;
+      }
+      const cfg = loadSyncCfg();
+      if (cfg) {
+        setSyncMsg("Synchronisiere …");
+        try {
+          const r = await reconcile(cfg, local);
+          remoteShaRef.current = r.sha;
+          local = r.local;
+          flashSync(r.msg);
+        } catch (e) {
+          flashSync("Sync-Fehler — offline?");
+        }
+      }
+      setData(local);
+    })();
+  }, []);
+
+  async function persist(next) {
+    next = { ...next, updatedAt: new Date().toISOString() };
+    setData(next);
+    try {
+      await storageApi.set(STORAGE_KEY, JSON.stringify(next));
+      setSaveState("Gespeichert ✓");
+      setTimeout(() => setSaveState(""), 1500);
+    } catch {
+      setSaveState("Speichern fehlgeschlagen");
+      setStorageOk(false);
+    }
+    if (syncCfg) {
+      try {
+        remoteShaRef.current = await ghPut(syncCfg, next, remoteShaRef.current);
+        flashSync("Synchronisiert ✓");
+      } catch (e) {
+        // sha veraltet (anderes Gerät hat geschrieben) → aktuelle Version holen, einmal erneut
+        try {
+          const remote = await ghGet(syncCfg);
+          remoteShaRef.current = await ghPut(syncCfg, next, remote.notFound ? null : remote.sha);
+          flashSync("Synchronisiert ✓");
+        } catch (e2) {
+          flashSync("Sync-Fehler — lokal gespeichert");
+        }
+      }
+    }
+  }
+
+  if (!data) {
+    return (
+      <div style={{ background: T.bg, minHeight: "100vh", display: "grid",
+        placeItems: "center", color: T.dim, fontFamily: T.body }}>
+        Lade deine Trainingsdaten …
+      </div>
+    );
+  }
+
+  const strengthCount = data.workouts.filter((w) => isStrength(w.type)).length;
+
+  return (
+    <div style={{ background: T.bg, minHeight: "100vh", color: T.text, fontFamily: T.body }}>
+      <div style={{ maxWidth: 480, margin: "0 auto", padding: "16px 14px 90px" }}>
+        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-end", marginBottom: 14 }}>
+          <div>
+            <div style={{ fontFamily: T.display, fontSize: 34, fontWeight: 700, lineHeight: 1, letterSpacing: 0.5 }}>
+              TRAININGSLOG
+            </div>
+            <div style={{ color: T.dim, fontSize: 12, marginTop: 4 }}>
+              {data.settings.goalLabel} · Zyklus OK A → UK → OK B
+            </div>
+          </div>
+          <div style={{ textAlign: "right" }}>
+            <div style={{ fontSize: 12, color: T.good, minHeight: 16 }}>{saveState}</div>
+            <div style={{ fontSize: 11, color: syncMsg.indexOf("Fehler") >= 0 ? T.warn : T.uk, minHeight: 14 }}>{syncMsg}</div>
+          </div>
+        </div>
+
+        {storageOk === false && (
+          <Card style={{ borderColor: T.warn + "88" }}>
+            <div style={{ color: T.warn, fontWeight: 700, marginBottom: 4 }}>
+              Browser-Speicher nicht verfügbar
+            </div>
+            <div style={{ fontSize: 13, lineHeight: 1.5 }}>
+              Eingaben gehen beim Schließen verloren (evtl. Privat-/Inkognito-Modus?).
+              Im normalen Browser-Modus öffnen. Backup jederzeit über „Plan → Daten sichern".
+            </div>
+          </Card>
+        )}
+
+        {/* Zyklus-Band */}
+        <Card style={{ display: "flex", alignItems: "center", gap: 10 }}>
+          {CYCLE.map((t, i) => {
+            const isNext = i === strengthCount % 3;
+            return (
+              <div key={i} style={{
+                flex: 1, textAlign: "center", padding: "10px 0", borderRadius: 10,
+                fontFamily: T.display, fontSize: 22, fontWeight: 700,
+                background: isNext ? typeColor(t) : T.panelSoft,
+                color: isNext ? "#141922" : T.dim,
+                border: isNext ? "none" : "1px dashed " + T.line,
+              }}>
+                {shortLabel(t)}
+                {isNext && <div style={{ fontSize: 11, fontFamily: T.body, fontWeight: 600 }}>als Nächstes</div>}
+              </div>
+            );
+          })}
+        </Card>
+
+        {tab === "training" && !active && (
+          <TrainingHome data={data} persist={persist}
+            onStart={(type) => {
+              const tmpl = data.templates[type] || [];
+              const dl = activeDeload(data.deloads);
+              const nSets = (ex) => (dl ? Math.max(1, Math.round(ex.sets / 2)) : ex.sets);
+              setActive({
+                id: uid(), date: todayStr(), type, deload: !!dl,
+                entries: tmpl.map((ex) => ({
+                  name: ex.name,
+                  target: dl
+                    ? "Deload: " + nSets(ex) + "×" + ex.reps + " @RIR 3-4"
+                    : ex.sets + "×" + ex.reps + " @RIR " + ex.rir,
+                  sets: Array.from({ length: nSets(ex) }, () => ({ w: "", r: "", rir: "" })),
+                })),
+                soreness: "", fatigue: "", note: "",
+              });
+            }}
+          />
+        )}
+
+        {tab === "training" && active && (
+          <SessionLogger session={active} data={data}
+            onChange={setActive}
+            onCancel={() => setActive(null)}
+            onSave={() => {
+              persist({ ...data, workouts: [...data.workouts, active] });
+              setActive(null);
+            }}
+          />
+        )}
+
+        {tab === "verlauf" && <HistoryTab data={data} persist={persist} />}
+        {tab === "koerper" && <BodyTab data={data} persist={persist} />}
+        {tab === "plan" && <PlanTab data={data} persist={persist}
+          syncCfg={syncCfg} onSaveCfg={handleSaveCfg} onClearCfg={handleClearCfg}
+          syncNow={() => runSync(syncCfg, data)} />}
+      </div>
+
+      <div style={{
+        position: "fixed", bottom: 0, left: 0, right: 0,
+        background: T.panel, borderTop: "1px solid " + T.line,
+        display: "flex", justifyContent: "center",
+      }}>
+        <div style={{ display: "flex", width: "100%", maxWidth: 480 }}>
+          {[["training", "Training"], ["verlauf", "Verlauf"], ["koerper", "Körper"], ["plan", "Plan"]].map(([k, label]) => (
+            <button key={k} onClick={() => setTab(k)}
+              style={{
+                flex: 1, padding: "14px 0 16px", background: "transparent", border: "none",
+                color: tab === k ? T.ok : T.dim, fontWeight: tab === k ? 700 : 500,
+                fontSize: 14, cursor: "pointer", fontFamily: T.body,
+                borderTop: tab === k ? "2px solid " + T.ok : "2px solid transparent",
+              }}>
+              {label}
+            </button>
+          ))}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+/* ============================================================
+   TAB: TRAINING
+   ============================================================ */
+function TrainingHome({ data, persist, onStart }) {
+  const next = nextSessionType(data.workouts);
+  const [jogOpen, setJogOpen] = useState(false);
+  const [jogMin, setJogMin] = useState("");
+  const [jogKm, setJogKm] = useState("");
+
+  const last = data.workouts[data.workouts.length - 1];
+  const weekStart = new Date(); weekStart.setDate(weekStart.getDate() - 6);
+  const thisWeek = data.workouts.filter((w) => new Date(w.date) >= weekStart);
+  const strengthWk = thisWeek.filter((w) => isStrength(w.type)).length;
+  const vbWk = thisWeek.filter((w) => w.type === "Volleyball").length;
+  const jogWk = thisWeek.filter((w) => w.type === "Joggen").length;
+
+  function saveJog() {
+    persist({
+      ...data,
+      workouts: [...data.workouts, {
+        id: uid(), date: todayStr(), type: "Joggen",
+        duration: jogMin ? +jogMin : null, distance: jogKm ? +jogKm : null,
+        entries: [], soreness: "", fatigue: "", note: "",
+      }],
+    });
+    setJogOpen(false); setJogMin(""); setJogKm("");
+  }
+
+  return (
+    <React.Fragment>
+      <Card>
+        <div style={{ fontFamily: T.display, fontSize: 20, fontWeight: 700, marginBottom: 8 }}>
+          Krafteinheit starten
+        </div>
+        <div style={{ display: "flex", gap: 8 }}>
+          {CYCLE.map((t) => (
+            <Btn key={t} color={typeColor(t)} onClick={() => onStart(t)}
+              style={{ flex: 1, opacity: next === t ? 1 : 0.5, padding: "11px 4px" }}>
+              {shortLabel(t)}{next === t ? " · dran" : ""}
+            </Btn>
+          ))}
+        </div>
+        <div style={{ color: T.dim, fontSize: 12, marginTop: 10 }}>
+          Der Zyklus ist eine Empfehlung — du trainierst situativ, alle Buttons gehen immer.
+        </div>
+      </Card>
+
+      <Card>
+        <div style={{ fontFamily: T.display, fontSize: 20, fontWeight: 700, marginBottom: 8 }}>
+          Cardio loggen
+        </div>
+        <div style={{ display: "flex", gap: 8 }}>
+          <Btn color={T.vb} ghost style={{ flex: 1 }}
+            onClick={() => persist({ ...data, workouts: [...data.workouts,
+              { id: uid(), date: todayStr(), type: "Volleyball", entries: [], soreness: "", fatigue: "", note: "" }] })}>
+            Volleyball heute 🏐
+          </Btn>
+          <Btn color={T.jog} ghost style={{ flex: 1 }} onClick={() => setJogOpen(!jogOpen)}>
+            Joggen 🏃
+          </Btn>
+        </div>
+        {jogOpen && (
+          <div style={{ display: "flex", gap: 8, alignItems: "center", marginTop: 10 }}>
+            <NumInput value={jogMin} onChange={setJogMin} placeholder="min" width={70} />
+            <NumInput value={jogKm} onChange={setJogKm} placeholder="km" width={70} />
+            <Btn color={T.jog} onClick={saveJog} style={{ flex: 1 }}>Speichern</Btn>
+          </div>
+        )}
+        <div style={{ color: T.dim, fontSize: 12, marginTop: 10 }}>
+          Tipp: Joggen locker halten und mit Abstand zur UK-Einheit legen —
+          so bleibt die Interferenz mit dem Muskelaufbau minimal.
+        </div>
+      </Card>
+
+      <FatigueMonitor data={data} persist={persist} />
+
+      <Card>
+        <div style={{ fontSize: 13, color: T.dim, marginBottom: 6 }}>Letzte 7 Tage</div>
+        <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+          <Pill color={T.ok}>{strengthWk} / 3 Kraft</Pill>
+          <Pill color={T.vb}>{vbWk} / 2 Volleyball</Pill>
+          {jogWk > 0 && <Pill color={T.jog}>{jogWk}× Joggen</Pill>}
+          {last && <Pill color={typeColor(last.type)}>Zuletzt: {shortLabel(last.type)} am {fmtDate(last.date)}</Pill>}
+        </div>
+      </Card>
+    </React.Fragment>
+  );
+}
+
+/* ============================================================
+   ERMÜDUNGS-MONITOR & DELOAD
+   ============================================================ */
+function FatigueMonitor({ data, persist }) {
+  const fs = fatigueStatus(data.workouts, data.deloads);
+  const dl = activeDeload(data.deloads);
+
+  const lvlColor = fs.level === "red" ? T.warn : fs.level === "yellow" ? T.ok : T.good;
+  const lvlText =
+    fs.level === "red"
+      ? "Hohe Ermüdungslast — Deload-Woche jetzt einplanen."
+      : fs.level === "yellow"
+      ? "Ermüdung steigt — Deload in den nächsten 1–2 Wochen einplanen."
+      : "Ermüdung im grünen Bereich — normal weitertrainieren.";
+
+  function startDeload() {
+    persist({
+      ...data,
+      deloads: [...data.deloads, { id: uid(), start: todayStr(), end: addDays(todayStr(), 6) }],
+    });
+  }
+  function endDeload() {
+    persist({
+      ...data,
+      deloads: data.deloads.map((d) =>
+        d.id === dl.id ? { ...d, end: addDays(todayStr(), -1) } : d
+      ),
+    });
+  }
+
+  if (dl) {
+    return (
+      <Card style={{ borderColor: T.jog + "88" }}>
+        <div style={{ color: T.jog, fontWeight: 700, marginBottom: 4 }}>
+          Deload-Woche aktiv (bis {fmtDate(dl.end)})
+        </div>
+        <div style={{ fontSize: 13, lineHeight: 1.5 }}>
+          Sätze werden beim Einheiten-Start automatisch halbiert, Ziel RIR 3–4.
+          Gewichte moderat, keine PRs — der Reiz bleibt, die Ermüdung baut sich ab.
+        </div>
+        <Btn ghost small color={T.jog} style={{ marginTop: 8 }} onClick={endDeload}>
+          Deload vorzeitig beenden
+        </Btn>
+      </Card>
+    );
+  }
+
+  return (
+    <Card style={{ borderColor: lvlColor + "55" }}>
+      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 6 }}>
+        <div style={{ fontFamily: T.display, fontSize: 20, fontWeight: 700 }}>
+          Ermüdungs-Monitor
+        </div>
+        <span style={{
+          width: 12, height: 12, borderRadius: 999, background: lvlColor,
+          display: "inline-block", boxShadow: "0 0 8px " + lvlColor + "88",
+        }} />
+      </div>
+      <div style={{ display: "flex", gap: 8, flexWrap: "wrap", marginBottom: 8 }}>
+        <Pill color={lvlColor}>Ermüdung Ø {fs.avgF != null ? fs.avgF + "/10" : "—"}</Pill>
+        <Pill color={lvlColor}>Muskelkater Ø {fs.avgS != null ? fs.avgS + "/10" : "—"}</Pill>
+        <Pill color={fs.weeks >= 6 ? T.ok : T.dim}>{fs.weeks} Wo. seit Deload</Pill>
+      </div>
+      <div style={{ fontSize: 13, lineHeight: 1.5 }}>{lvlText}</div>
+      {fs.n < 3 && (
+        <div style={{ color: T.dim, fontSize: 12, marginTop: 6 }}>
+          Trage beim Speichern deiner Einheiten die Ermüdung (0-10) ein — ab 3
+          bewerteten Einheiten wird die Ampel aussagekräftig.
+        </div>
+      )}
+      {fs.level !== "green" && (
+        <Btn color={lvlColor} style={{ width: "100%", marginTop: 10 }} onClick={startDeload}>
+          Deload-Woche jetzt starten (7 Tage)
+        </Btn>
+      )}
+      {fs.level === "green" && (
+        <Btn ghost small color={T.dim} style={{ marginTop: 8 }} onClick={startDeload}>
+          Deload trotzdem manuell starten
+        </Btn>
+      )}
+    </Card>
+  );
+}
+
+/* ============================================================
+   LOGGER
+   ============================================================ */
+function SessionLogger({ session, data, onChange, onCancel, onSave }) {
+  const setField = (patch) => onChange({ ...session, ...patch });
+  const setSet = (ei, si, key, val) => {
+    const entries = session.entries.map((e, i) =>
+      i !== ei ? e : { ...e, sets: e.sets.map((s, j) => (j !== si ? s : { ...s, [key]: val })) }
+    );
+    onChange({ ...session, entries });
+  };
+
+  const move = (ei, dir) => {
+    const j = ei + dir;
+    if (j < 0 || j >= session.entries.length) return;
+    const entries = [...session.entries];
+    [entries[ei], entries[j]] = [entries[j], entries[ei]];
+    onChange({ ...session, entries });
+  };
+
+  const filled = session.entries.some((e) => e.sets.some((s) => s.w && s.r));
+
+  return (
+    <React.Fragment>
+      <Card style={{ borderColor: typeColor(session.type) + "66" }}>
+        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+          <div style={{ fontFamily: T.display, fontSize: 24, fontWeight: 700 }}>
+            {typeLabel(session.type).toUpperCase()} · {fmtDate(session.date)}
+          </div>
+          <Pill color={typeColor(session.type)}>{shortLabel(session.type)}</Pill>
+        </div>
+        {session.deload && (
+          <div style={{ color: T.jog, fontSize: 13, marginTop: 6 }}>
+            Deload-Einheit: Sätze halbiert, RIR 3–4, Gewichte moderat — bewusst leicht bleiben.
+          </div>
+        )}
+      </Card>
+
+      {session.entries.map((ex, ei) => {
+        const prev = lastPerformance(data.workouts, ex.name);
+        return (
+          <Card key={ei}>
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+              <div style={{ fontWeight: 700, fontSize: 15 }}>{ex.name}</div>
+              <div style={{ display: "flex", gap: 4 }}>
+                <Btn ghost small color={T.dim} onClick={() => move(ei, -1)} style={{ padding: "2px 9px" }}>▲</Btn>
+                <Btn ghost small color={T.dim} onClick={() => move(ei, 1)} style={{ padding: "2px 9px" }}>▼</Btn>
+              </div>
+            </div>
+            <div style={{ color: T.dim, fontSize: 12, margin: "2px 0 8px" }}>
+              Ziel: {ex.target}
+              {prev && (
+                <span style={{ color: typeColor(session.type), display: "block" }}>
+                  Letztes Mal ({fmtDate(prev.date)}):{" "}
+                  {prev.sets.filter((s) => s.w || s.r)
+                    .map((s) => s.w + "kg×" + s.r + (s.rir !== "" ? "@" + s.rir : "")).join("  ·  ")}
+                </span>
+              )}
+            </div>
+            <div style={{ display: "grid", gridTemplateColumns: "24px 1fr 1fr 1fr", gap: 6,
+              alignItems: "center", fontSize: 12, color: T.dim }}>
+              <div></div><div style={{ textAlign: "center" }}>kg</div>
+              <div style={{ textAlign: "center" }}>Wdh.</div><div style={{ textAlign: "center" }}>RIR</div>
+              {ex.sets.map((s, si) => (
+                <FragmentRow key={si} idx={si + 1}
+                  w={s.w} r={s.r} rir={s.rir}
+                  onW={(v) => setSet(ei, si, "w", v)}
+                  onR={(v) => setSet(ei, si, "r", v)}
+                  onRir={(v) => setSet(ei, si, "rir", v)} />
+              ))}
+            </div>
+          </Card>
+        );
+      })}
+
+      <Card>
+        <div style={{ fontWeight: 700, marginBottom: 8 }}>Wie ging's? (optional)</div>
+        <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
+          <span style={{ fontSize: 13, color: T.dim }}>Muskelkater 0-10</span>
+          <NumInput value={session.soreness} onChange={(v) => setField({ soreness: v })} width={56} />
+          <span style={{ fontSize: 13, color: T.dim }}>Ermüdung 0-10</span>
+          <NumInput value={session.fatigue} onChange={(v) => setField({ fatigue: v })} width={56} />
+        </div>
+        <input value={session.note} placeholder="Notiz (z. B. Maschine besetzt, Alternative …)"
+          onChange={(e) => setField({ note: e.target.value })}
+          style={{ marginTop: 10, width: "100%", background: T.panelSoft, color: T.text,
+            border: "1px solid " + T.line, borderRadius: 8, padding: "10px 10px",
+            fontSize: 14, fontFamily: T.body }} />
+      </Card>
+
+      <div style={{ display: "flex", gap: 8 }}>
+        <Btn ghost color={T.warn} onClick={onCancel} style={{ flex: 1 }}>Verwerfen</Btn>
+        <Btn color={filled ? T.good : T.dim} onClick={filled ? onSave : undefined} style={{ flex: 2 }}>
+          Einheit speichern
+        </Btn>
+      </div>
+      {!filled && <div style={{ color: T.dim, fontSize: 12, marginTop: 6, textAlign: "center" }}>
+        Mindestens einen Satz mit kg und Wdh. eintragen, dann kannst du speichern.
+      </div>}
+    </React.Fragment>
+  );
+}
+
+function FragmentRow({ idx, w, r, rir, onW, onR, onRir }) {
+  return (
+    <React.Fragment>
+      <div style={{ color: T.dim, fontSize: 13 }}>{idx}</div>
+      <NumInput value={w} onChange={onW} placeholder="—" width="100%" />
+      <NumInput value={r} onChange={onR} placeholder="—" width="100%" />
+      <NumInput value={rir} onChange={onRir} placeholder="—" width="100%" />
+    </React.Fragment>
+  );
+}
+
+/* ============================================================
+   TAB: VERLAUF & PROGRESSION
+   ============================================================ */
+function HistoryTab({ data, persist }) {
+  const allNames = useMemo(() => {
+    const s = new Set();
+    data.workouts.forEach((w) => (w.entries || []).forEach((e) => {
+      if (e.sets.some((x) => x.w && x.r)) s.add(e.name);
+    }));
+    return [...s];
+  }, [data.workouts]);
+
+  const [sel, setSel] = useState("");
+  const exName = sel || allNames[0] || "";
+
+  const series = useMemo(() => {
+    const rows = [];
+    data.workouts.forEach((w) => {
+      const e = (w.entries || []).find((x) => x.name === exName);
+      if (!e) return;
+      const done = e.sets.filter((s) => s.w && s.r).map((s) => ({ w: +s.w, r: +s.r }));
+      if (!done.length) return;
+      const top = done.reduce((a, b) => (b.w > a.w ? b : a));
+      rows.push({
+        date: fmtDate(w.date),
+        top: top.w,
+        e1: Math.round(est1RM(top.w, top.r) * 10) / 10,
+      });
+    });
+    return rows;
+  }, [data.workouts, exName]);
+
+  return (
+    <React.Fragment>
+      <Card>
+        <div style={{ fontFamily: T.display, fontSize: 20, fontWeight: 700, marginBottom: 8 }}>
+          Progression pro Übung
+        </div>
+        {allNames.length === 0 ? (
+          <div style={{ color: T.dim, fontSize: 14 }}>
+            Noch keine Daten. Logge deine erste Einheit im Tab „Training" — danach entstehen hier deine Verlaufskurven.
+          </div>
+        ) : (
+          <React.Fragment>
+            <select value={exName} onChange={(e) => setSel(e.target.value)}
+              style={{ width: "100%", background: T.panelSoft, color: T.text,
+                border: "1px solid " + T.line, borderRadius: 8, padding: 10, fontSize: 14, fontFamily: T.body }}>
+              {allNames.map((n) => <option key={n} value={n}>{n}</option>)}
+            </select>
+            <div style={{ marginTop: 12 }}>
+              <MiniChart
+                labels={series.map((r) => r.date)}
+                lines={[
+                  { name: "Topsatz (kg)", color: T.ok, values: series.map((r) => r.top) },
+                  { name: "e1RM (kg)", color: T.uk, values: series.map((r) => r.e1) },
+                ]} />
+            </div>
+            <div style={{ color: T.dim, fontSize: 12, marginTop: 6 }}>
+              e1RM = geschätztes Maximalgewicht für 1 Wdh. (Epley: Gewicht × (1 + Wdh./30)).
+            </div>
+          </React.Fragment>
+        )}
+      </Card>
+
+      <FatigueChart data={data} />
+
+      <Card>
+        <div style={{ fontFamily: T.display, fontSize: 20, fontWeight: 700, marginBottom: 8 }}>
+          Alle Einheiten
+        </div>
+        {data.workouts.length === 0 && (
+          <div style={{ color: T.dim, fontSize: 14 }}>Noch keine Einheiten geloggt.</div>
+        )}
+        {[...data.workouts].reverse().map((w) => (
+          <div key={w.id} style={{ borderTop: "1px solid " + T.line, padding: "10px 0",
+            display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
+            <div>
+              <Pill color={typeColor(w.type)}>{shortLabel(w.type)}</Pill>
+              <span style={{ marginLeft: 8, fontSize: 14 }}>{fmtDate(w.date)}</span>
+              {w.type === "Joggen" && (w.duration || w.distance) ? (
+                <span style={{ color: T.dim, fontSize: 12, marginLeft: 8 }}>
+                  {w.duration ? w.duration + " min" : ""}{w.duration && w.distance ? " · " : ""}{w.distance ? w.distance + " km" : ""}
+                </span>
+              ) : null}
+              {(w.soreness || w.fatigue) ? (
+                <span style={{ color: T.dim, fontSize: 12, marginLeft: 8 }}>
+                  {w.soreness ? "MK " + w.soreness + "/10" : ""} {w.fatigue ? "· Erm. " + w.fatigue + "/10" : ""}
+                </span>
+              ) : null}
+              {w.note && <div style={{ color: T.dim, fontSize: 12 }}>{w.note}</div>}
+            </div>
+            <Btn ghost small color={T.warn}
+              onClick={() => persist({ ...data, workouts: data.workouts.filter((x) => x.id !== w.id) })}>
+              Löschen
+            </Btn>
+          </div>
+        ))}
+      </Card>
+    </React.Fragment>
+  );
+}
+
+function FatigueChart({ data }) {
+  const rows = data.workouts
+    .filter((w) => isStrength(w.type) && ((w.fatigue !== "" && w.fatigue != null) || (w.soreness !== "" && w.soreness != null)))
+    .map((w) => ({
+      date: fmtDate(w.date),
+      f: w.fatigue !== "" && w.fatigue != null ? +w.fatigue : null,
+      s: w.soreness !== "" && w.soreness != null ? +w.soreness : null,
+    }));
+
+  if (rows.length === 0) return null;
+
+  return (
+    <Card>
+      <div style={{ fontFamily: T.display, fontSize: 20, fontWeight: 700, marginBottom: 8 }}>
+        Ermüdungsverlauf
+      </div>
+      <MiniChart
+        labels={rows.map((r) => r.date)}
+        yDomain={[0, 10]}
+        refY={7} refLabel="Deload-Schwelle"
+        lines={[
+          { name: "Ermüdung", color: T.warn, values: rows.map((r) => r.f) },
+          { name: "Muskelkater", color: T.uk, values: rows.map((r) => r.s) },
+        ]} />
+      <div style={{ color: T.dim, fontSize: 12, marginTop: 6 }}>
+        Steigt die Ermüdung über mehrere Einheiten Richtung 7, ist das dein Signal
+        für einen Deload — idealerweise bevor die Leistung einbricht.
+      </div>
+    </Card>
+  );
+}
+
+/* ============================================================
+   TAB: KÖRPER — Gewicht, KCAL, TDEE
+   ============================================================ */
+function BodyTab({ data, persist }) {
+  const [kg, setKg] = useState("");
+  const [kcal, setKcal] = useState("");
+  const [date, setDate] = useState(todayStr());
+
+  const wSeries = useMemo(() => trendSeries(data.weights, "kg"), [data.weights]);
+  const kSeries = useMemo(() => trendSeries(data.kcals, "kcal"), [data.kcals]);
+  const rate = useMemo(() => weeklyRate(wSeries), [wSeries]);
+  const goalMin = data.settings.goalMin, goalMax = data.settings.goalMax;
+
+  function addWeight() {
+    if (!kg || isNaN(+kg)) return;
+    persist({ ...data, weights: [...data.weights.filter((w) => w.date !== date), { date, kg: +kg }] });
+    setKg("");
+  }
+  function addKcal() {
+    if (!kcal || isNaN(+kcal)) return;
+    persist({ ...data, kcals: [...data.kcals.filter((k) => k.date !== date), { date, kcal: +kcal }] });
+    setKcal("");
+  }
+
+  let tdee = null;
+  const recentK = data.kcals.filter((k) => daysBetween(k.date, todayStr()) < 10);
+  if (rate && recentK.length >= 5) {
+    const avgIn = recentK.reduce((s, k) => s + k.kcal, 0) / recentK.length;
+    const kgPerWeek = (rate.pct / 100) * rate.trendKg;
+    const dailySurplus = (kgPerWeek * 7700) / 7;
+    const maintenance = Math.round(avgIn - dailySurplus);
+    const toDaily = (p) => Math.round(((p / 100) * rate.trendKg * 7700) / 7);
+    tdee = {
+      avgIn: Math.round(avgIn),
+      maintenance,
+      targetLow: maintenance + toDaily(goalMin),
+      targetHigh: maintenance + toDaily(goalMax),
+    };
+  }
+
+  let verdict = null;
+  if (rate) {
+    if (rate.pct < goalMin) verdict = {
+      color: T.uk, title: "Trend unter Zielband",
+      text: "Trend " + rate.pct + " %/Woche, Ziel " + goalMin + "–" + goalMax + " %. Kalorien leicht erhöhen und 1–2 Wochen beobachten.",
+    };
+    else if (rate.pct > goalMax) verdict = {
+      color: T.warn, title: "Trend über Zielband",
+      text: "Trend +" + rate.pct + " %/Woche, Ziel " + goalMin + "–" + goalMax + " %. Zu schnell = mehr Fettaufbau. Kalorien leicht reduzieren.",
+    };
+    else verdict = {
+      color: T.good, title: "Im Zielband — weiter so",
+      text: "+" + rate.pct + " %/Woche liegt im Lean-Bulk-Korridor von " + goalMin + "–" + goalMax + " %. Nichts ändern.",
+    };
+  }
+
+  return (
+    <React.Fragment>
+      <Card>
+        <div style={{ fontFamily: T.display, fontSize: 20, fontWeight: 700, marginBottom: 8 }}>
+          Tageswerte eintragen
+        </div>
+        <input type="date" value={date} onChange={(e) => setDate(e.target.value)}
+          style={{ background: T.panelSoft, color: T.text, border: "1px solid " + T.line,
+            borderRadius: 8, padding: "9px 8px", fontSize: 14, fontFamily: T.body, marginBottom: 8 }} />
+        <div style={{ display: "flex", gap: 8, alignItems: "center", marginBottom: 8 }}>
+          <NumInput value={kg} onChange={setKg} placeholder="kg" width={90} />
+          <Btn color={T.ok} onClick={addWeight} style={{ flex: 1 }}>Gewicht speichern</Btn>
+        </div>
+        <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
+          <NumInput value={kcal} onChange={setKcal} placeholder="kcal" width={90} />
+          <Btn color={T.uk} onClick={addKcal} style={{ flex: 1 }}>KCAL speichern</Btn>
+        </div>
+        <div style={{ color: T.dim, fontSize: 12, marginTop: 8 }}>
+          Gewicht: täglich, morgens, nüchtern. KCAL: Tagessumme am Abend —
+          Konsistenz beim Schätzen ist wichtiger als Perfektion.
+        </div>
+      </Card>
+
+      {tdee && (
+        <Card style={{ borderColor: T.ok + "66" }}>
+          <div style={{ color: T.ok, fontWeight: 700, marginBottom: 4 }}>
+            Deine Erhaltungskalorien (aus deinen Daten geschätzt)
+          </div>
+          <div style={{ fontSize: 14, lineHeight: 1.6 }}>
+            Ø-Zufuhr zuletzt: <b>{tdee.avgIn} kcal</b> · geschätzter Erhalt (TDEE): <b>≈ {tdee.maintenance} kcal</b>
+            <br />
+            Empfohlene Zufuhr fürs Zielband: <b>{tdee.targetLow}–{tdee.targetHigh} kcal/Tag</b>
+          </div>
+          <div style={{ color: T.dim, fontSize: 11, marginTop: 6 }}>
+            Rückgerechnet aus Zufuhr + Gewichtstrend (Näherung: ~7700 kcal/kg).
+            Wird mit jeder Woche Daten genauer.
+          </div>
+        </Card>
+      )}
+      {!tdee && data.kcals.length > 0 && (
+        <Card>
+          <div style={{ color: T.dim, fontSize: 13 }}>
+            TDEE-Schätzung erscheint, sobald mind. 5 kcal-Einträge der letzten 10 Tage
+            und ca. eine Woche Wiegungen vorliegen.
+          </div>
+        </Card>
+      )}
+
+      {verdict && (
+        <Card style={{ borderColor: verdict.color + "66" }}>
+          <div style={{ color: verdict.color, fontWeight: 700, marginBottom: 4 }}>{verdict.title}</div>
+          <div style={{ fontSize: 14, lineHeight: 1.5 }}>{verdict.text}</div>
+          <div style={{ color: T.dim, fontSize: 11, marginTop: 6 }}>
+            Berechnet über {rate.days} Tage aus dem 7-Tage-Trendgewicht.
+          </div>
+        </Card>
+      )}
+
+      <Card>
+        <div style={{ fontFamily: T.display, fontSize: 20, fontWeight: 700, marginBottom: 8 }}>
+          Gewicht & 7-Tage-Trend
+        </div>
+        {wSeries.length === 0 ? (
+          <div style={{ color: T.dim, fontSize: 14 }}>
+            Noch keine Wiegungen — trage oben deinen ersten Wert ein.
+          </div>
+        ) : (
+          <MiniChart
+            labels={wSeries.map((p) => fmtDate(p.date))}
+            lines={[
+              { name: "Gewicht", color: T.dim, width: 1, values: wSeries.map((p) => p.value) },
+              { name: "Trend", color: T.ok, width: 2.5, dots: false, values: wSeries.map((p) => p.trend) },
+            ]} />
+        )}
+      </Card>
+
+      <Card>
+        <div style={{ fontFamily: T.display, fontSize: 20, fontWeight: 700, marginBottom: 8 }}>
+          KCAL-Zufuhr
+        </div>
+        {kSeries.length === 0 ? (
+          <div style={{ color: T.dim, fontSize: 14 }}>
+            Noch keine kcal-Einträge — nach den ersten Einträgen siehst du hier
+            Tageswerte und den 7-Tage-Durchschnitt.
+          </div>
+        ) : (
+          <MiniChart
+            labels={kSeries.map((p) => fmtDate(p.date))}
+            lines={[
+              { name: "kcal", color: T.dim, width: 1, values: kSeries.map((p) => p.value) },
+              { name: "Ø 7 Tage", color: T.uk, width: 2.5, dots: false, values: kSeries.map((p) => p.trend) },
+            ]} />
+        )}
+      </Card>
+    </React.Fragment>
+  );
+}
+
+/* ============================================================
+   TAB: PLAN
+   ============================================================ */
+function PlanTab({ data, persist, syncCfg, onSaveCfg, onClearCfg, syncNow }) {
+  const [type, setType] = useState("OK_A");
+  const tmpl = data.templates[type];
+
+  const update = (idx, key, val) => {
+    const templates = { ...data.templates,
+      [type]: tmpl.map((e, i) => (i !== idx ? e : { ...e, [key]: key === "sets" ? Math.max(1, +val || 1) : val })) };
+    persist({ ...data, templates });
+  };
+
+  const moveTmpl = (i, dir) => {
+    const j = i + dir;
+    if (j < 0 || j >= tmpl.length) return;
+    const arr = [...tmpl];
+    [arr[i], arr[j]] = [arr[j], arr[i]];
+    persist({ ...data, templates: { ...data.templates, [type]: arr } });
+  };
+
+  return (
+    <React.Fragment>
+      <Card>
+        <div style={{ fontFamily: T.display, fontSize: 20, fontWeight: 700, marginBottom: 4 }}>
+          Trainingsvorlagen
+        </div>
+        <div style={{ color: T.dim, fontSize: 12, marginBottom: 10 }}>
+          OK A = dein bisheriger Plan · OK B = Variante (vertikaler Druck + hintere
+          Schulter) · UK mit Rumänischem Kreuzheben. Reihenfolge per ▲▼, alles anpassbar.
+        </div>
+        <div style={{ display: "flex", gap: 8, marginBottom: 12 }}>
+          {CYCLE.map((t) => (
+            <Btn key={t} small color={typeColor(t)} ghost={type !== t} onClick={() => setType(t)} style={{ flex: 1 }}>
+              {shortLabel(t)}
+            </Btn>
+          ))}
+        </div>
+
+        {tmpl.map((ex, i) => (
+          <div key={ex.id} style={{ borderTop: "1px solid " + T.line, padding: "10px 0" }}>
+            <input value={ex.name} onChange={(e) => update(i, "name", e.target.value)}
+              style={{ width: "100%", background: "transparent", color: T.text, border: "none",
+                fontSize: 15, fontWeight: 700, fontFamily: T.body, marginBottom: 6 }} />
+            <div style={{ display: "flex", gap: 6, alignItems: "center", fontSize: 12, color: T.dim, flexWrap: "wrap" }}>
+              Sätze <NumInput value={ex.sets} onChange={(v) => update(i, "sets", v)} width={52} />
+              Wdh. <input value={ex.reps} onChange={(e) => update(i, "reps", e.target.value)}
+                style={{ width: 64, background: T.panelSoft, color: T.text, border: "1px solid " + T.line,
+                  borderRadius: 8, padding: "8px 6px", fontSize: 14, textAlign: "center", fontFamily: T.body }} />
+              RIR <input value={ex.rir} onChange={(e) => update(i, "rir", e.target.value)}
+                style={{ width: 52, background: T.panelSoft, color: T.text, border: "1px solid " + T.line,
+                  borderRadius: 8, padding: "8px 6px", fontSize: 14, textAlign: "center", fontFamily: T.body }} />
+              <Btn ghost small color={T.dim} onClick={() => moveTmpl(i, -1)} style={{ padding: "2px 8px" }}>▲</Btn>
+              <Btn ghost small color={T.dim} onClick={() => moveTmpl(i, 1)} style={{ padding: "2px 8px" }}>▼</Btn>
+              <Btn ghost small color={T.warn}
+                onClick={() => persist({ ...data, templates: { ...data.templates, [type]: tmpl.filter((_, j) => j !== i) } })}>
+                ✕
+              </Btn>
+            </div>
+          </div>
+        ))}
+        <Btn ghost color={typeColor(type)} style={{ width: "100%", marginTop: 10 }}
+          onClick={() => persist({ ...data, templates: { ...data.templates,
+            [type]: [...tmpl, { id: uid(), name: "Neue Übung", sets: 3, reps: "8-12", rir: "1-2" }] } })}>
+          + Übung hinzufügen
+        </Btn>
+      </Card>
+
+      <Card>
+        <div style={{ fontFamily: T.display, fontSize: 20, fontWeight: 700, marginBottom: 4 }}>
+          Zielband Gewichtstrend
+        </div>
+        <div style={{ color: T.dim, fontSize: 12, marginBottom: 10 }}>
+          Lean Bulk: verbreitete Richtwerte +0,1 bis +0,25 % Körpergewicht/Woche.
+        </div>
+        <div style={{ display: "flex", gap: 10, alignItems: "center", fontSize: 13, color: T.dim }}>
+          von <NumInput value={data.settings.goalMin}
+            onChange={(v) => persist({ ...data, settings: { ...data.settings, goalMin: +v || 0 } })} width={70} />
+          bis <NumInput value={data.settings.goalMax}
+            onChange={(v) => persist({ ...data, settings: { ...data.settings, goalMax: +v || 0 } })} width={70} />
+          %/Woche
+        </div>
+      </Card>
+
+      <SyncCard cfg={syncCfg} onSaveCfg={onSaveCfg} onClearCfg={onClearCfg} syncNow={syncNow} />
+
+      <DataCard data={data} persist={persist} />
+    </React.Fragment>
+  );
+}
+
+/* ============================================================
+   GERÄTE-SYNC ÜBER GITHUB
+   ============================================================ */
+function SyncCard({ cfg, onSaveCfg, onClearCfg, syncNow }) {
+  const [repo, setRepo] = useState(cfg ? cfg.repo : "");
+  const [token, setToken] = useState(cfg ? cfg.token : "");
+
+  const inStyle = {
+    width: "100%", background: T.panelSoft, color: T.text,
+    border: "1px solid " + T.line, borderRadius: 8, padding: "9px 10px",
+    fontSize: 14, fontFamily: T.body, marginTop: 8,
+  };
+
+  return (
+    <Card style={{ borderColor: cfg ? T.good + "55" : T.line }}>
+      <div style={{ fontFamily: T.display, fontSize: 20, fontWeight: 700, marginBottom: 4 }}>
+        Geräte-Sync über GitHub {cfg ? "· aktiv ✓" : ""}
+      </div>
+      <div style={{ color: T.dim, fontSize: 12, marginBottom: 4, lineHeight: 1.5 }}>
+        Speichert deine Daten als data.json in einem <b>privaten</b> GitHub-Repo.
+        Auf jedem Gerät einmal Repo + Token eintragen — danach gleichen sich alle
+        Geräte automatisch ab (der neuere Stand gewinnt).
+      </div>
+      <input value={repo} onChange={(e) => setRepo(e.target.value)}
+        placeholder="Repo: benutzername/trainingsdaten" style={inStyle}
+        autoCapitalize="none" autoCorrect="off" />
+      <input value={token} onChange={(e) => setToken(e.target.value)} type="password"
+        placeholder="Fine-grained Token (github_pat_…)" style={inStyle}
+        autoCapitalize="none" autoCorrect="off" />
+      <div style={{ display: "flex", gap: 8, marginTop: 10, flexWrap: "wrap" }}>
+        <Btn small color={T.good}
+          onClick={() => repo.indexOf("/") > 0 && token ? onSaveCfg({ repo: repo.trim(), token: token.trim() }) : null}>
+          {cfg ? "Verbindung aktualisieren" : "Sync einrichten"}
+        </Btn>
+        {cfg && <Btn ghost small color={T.uk} onClick={syncNow}>Jetzt synchronisieren</Btn>}
+        {cfg && <Btn ghost small color={T.warn} onClick={onClearCfg}>Sync trennen</Btn>}
+      </div>
+      <div style={{ color: T.dim, fontSize: 11, marginTop: 8, lineHeight: 1.5 }}>
+        Token nur mit Zugriff auf dieses eine Repo anlegen (Contents: Read & Write)
+        und niemandem weitergeben. Es wird nur lokal auf deinen Geräten gespeichert.
+      </div>
+    </Card>
+  );
+}
+
+/* ============================================================
+   DATEN SICHERN & ÜBERTRAGEN
+   ============================================================ */
+function DataCard({ data, persist }) {
+  const [showExport, setShowExport] = useState(false);
+  const [imp, setImp] = useState("");
+  const [msg, setMsg] = useState("");
+
+  function doImport() {
+    try {
+      const parsed = migrate(JSON.parse(imp));
+      persist(parsed);
+      setMsg("Import erfolgreich ✓");
+      setImp("");
+    } catch (e) {
+      setMsg("Import fehlgeschlagen — ist das vollständige JSON eingefügt?");
+    }
+  }
+
+  const taStyle = {
+    width: "100%", minHeight: 90, background: T.panelSoft, color: T.text,
+    border: "1px solid " + T.line, borderRadius: 8, padding: 8,
+    fontSize: 11, fontFamily: "monospace", marginTop: 8,
+  };
+
+  return (
+    <Card>
+      <div style={{ fontFamily: T.display, fontSize: 20, fontWeight: 700, marginBottom: 4 }}>
+        Daten sichern & übertragen
+      </div>
+      <div style={{ color: T.dim, fontSize: 12, marginBottom: 10 }}>
+        Export: alles markieren, kopieren, z. B. in eine Notiz sichern.
+        Import: gesichertes JSON einfügen und laden.
+      </div>
+      <Btn ghost small color={T.ok} onClick={() => setShowExport(!showExport)}>
+        {showExport ? "Export ausblenden" : "Export anzeigen"}
+      </Btn>
+      {showExport && (
+        <textarea readOnly value={JSON.stringify(data)} style={taStyle}
+          onFocus={(e) => e.target.select()} />
+      )}
+      <textarea value={imp} onChange={(e) => setImp(e.target.value)}
+        placeholder="Gesichertes JSON hier einfügen …" style={taStyle} />
+      <div style={{ display: "flex", gap: 8, alignItems: "center", marginTop: 8 }}>
+        <Btn small color={T.uk} onClick={doImport}>Import laden</Btn>
+        <span style={{ fontSize: 12, color: msg.indexOf("✓") >= 0 ? T.good : T.warn }}>{msg}</span>
+      </div>
+    </Card>
+  );
+}
+
+ReactDOM.createRoot(document.getElementById("root")).render(<TrainingsApp />);
+</script>
+</body>
+</html>
