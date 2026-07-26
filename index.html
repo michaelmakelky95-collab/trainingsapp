@@ -82,6 +82,10 @@ const DEFAULT = {
     ]
   },
   workouts: [], weights: [], kcals: [], deloads: [],
+  // meso: Mesozyklus-Steuerung. weeksTotal = Aufbauwochen (ohne Deload).
+  // startCount = Anzahl Krafteinheiten zu Zyklusbeginn (Zählung in Trainingswochen).
+  // sessionsPerWeek = wie viele Krafteinheiten als "eine Trainingswoche" gelten.
+  meso: {active:false, startCount:0, weeksTotal:4, sessionsPerWeek:3},
   settings: {goalMin:0.1, goalMax:0.25, goalLabel:'Lean Bulk'}
 };
 
@@ -109,6 +113,7 @@ function migrate(raw) {
   d.settings = Object.assign({}, DEFAULT.settings, raw.settings||{});
   d.kcals = raw.kcals||[];
   d.deloads = raw.deloads||[];
+  d.meso = Object.assign({}, DEFAULT.meso, raw.meso||{});
   let t = raw.templates||{};
   if(t.OK && !t.OK_A) t = {OK_A:t.OK, OK_B:DEFAULT.templates.OK_B, UK:t.UK};
   d.templates = {
@@ -236,6 +241,54 @@ function nextType() {
   return CYCLE[n%3];
 }
 
+/* ---- Mesozyklus-Steuerung ----
+   Zählt in TRAININGSWOCHEN statt Kalenderwochen (passt zu situativer Frequenz).
+   Eine Trainingswoche = sessionsPerWeek absolvierte Krafteinheiten seit Zyklusstart.
+   Phasen: Intro (Woche 1) → Aufbau (Wochen 2..weeksTotal-1) → Overreach (letzte Woche) → Deload.
+   Jede Phase liefert RIR-Ziel, Satz-Faktor und eine kurze Anweisung (aus Trainingspedia-Logik). */
+function mesoStatus() {
+  const m = data.meso || DEFAULT.meso;
+  if(!m.active) return {active:false};
+  const done = data.workouts.filter(w=>isStrength(w.type)).length - m.startCount;
+  const spw = Math.max(1, m.sessionsPerWeek||3);
+  const trainWeek = Math.floor(done/spw) + 1;        // 1-basiert
+  const sessionInWeek = (done % spw) + 1;
+  const wt = m.weeksTotal||4;
+
+  let phase, rir, setFactor, note, color;
+  if(trainWeek > wt) {
+    phase='Deload'; rir='3-4'; setFactor=0.5; color=C.jog;
+    note='Deload: Sätze halbiert, RIR 3–4, Gewichte moderat. Ermüdung abbauen, dann neuen Zyklus starten.';
+  } else if(trainWeek === 1) {
+    phase='Intro'; rir='2-3'; setFactor=0.8; color=C.uk;
+    note='Intro-Woche: ~80 % der Sätze, RIR 2–3. Bewusst nicht ans Limit — Reiz setzen, Muskelkater-Einbruch vermeiden.';
+  } else if(trainWeek === wt) {
+    phase='Overreach'; rir='0-1'; setFactor=1; color=C.warn;
+    note='Overreach-Woche: volles Volumen, RIR 0–1. Jetzt an die Grenze gehen — danach ist Deload fällig.';
+  } else {
+    phase='Aufbau'; rir='1-2'; setFactor=1; color=C.ok;
+    note='Aufbau-Woche: volles Volumen, RIR 1–2. Ein Gewicht pro Übung, sauber steigern.';
+  }
+  return {active:true, phase, rir, setFactor, note, color, trainWeek, sessionInWeek, spw, wt, done};
+}
+
+// Wie viele Sätze aus einer Vorlage in der aktuellen Meso-Phase? (Deload/Intro reduzieren)
+function mesoSets(exSets) {
+  const ms = mesoStatus();
+  if(!ms.active) {
+    // Ohne aktiven Mesozyklus greift nur der alte Deload-Mechanismus
+    return activeDeload() ? Math.max(1, Math.round(exSets/2)) : exSets;
+  }
+  return Math.max(1, Math.round(exSets * ms.setFactor));
+}
+
+// RIR-Ziel-Text für eine Übung in der aktuellen Phase (überschreibt Vorlagen-RIR in Intro/Overreach/Deload)
+function mesoRir(exRir) {
+  const ms = mesoStatus();
+  if(!ms.active) return exRir;
+  return ms.rir;
+}
+
 // ---- SVG Mini-Chart ----
 function svgChart(opts) {
   const {labels,lines,yDomain,refY,refLabel,h=180} = opts;
@@ -359,6 +412,58 @@ function buildApp() {
   `;
 }
 
+// ---- Mesozyklus-Karte ----
+function buildMesoCard() {
+  const m = data.meso || DEFAULT.meso;
+  if(!m.active) {
+    // Inaktiv: Setup-Karte zum Starten
+    return card(`
+      <div class="display" style="font-size:20px;font-weight:700;margin-bottom:4px">Mesozyklus</div>
+      <div class="text-dim" style="font-size:12px;margin-bottom:10px;line-height:1.5">
+        Strukturiert dein Training: Intro → Aufbau → Overreach → Deload. Zählt in
+        Trainingswochen (je ${m.sessionsPerWeek} Krafteinheiten), nicht in Kalenderwochen —
+        passt zu deiner situativen Frequenz.
+      </div>
+      <div class="row" style="font-size:13px;margin-bottom:10px">
+        <span class="text-dim">Aufbauwochen</span>
+        ${numInput('meso-weeks',m.weeksTotal,'',56+'px')}
+        <span class="text-dim">Einh./Woche</span>
+        ${numInput('meso-spw',m.sessionsPerWeek,'',56+'px')}
+      </div>
+      ${btn('Mesozyklus starten',C.ok,'meso:start',false,false,'width:100%')}
+    `);
+  }
+
+  const ms = mesoStatus();
+  // Fortschrittsband: eine Zelle pro Aufbauwoche + Deload
+  const cells = [];
+  for(let w=1; w<=ms.wt; w++){
+    const isNow = w===ms.trainWeek;
+    const label = w===1?'Intro':(w===ms.wt?'Over':'Auf'+w);
+    const col = w===1?C.uk:(w===ms.wt?C.warn:C.ok);
+    cells.push(`<div style="flex:1;text-align:center;padding:8px 0;border-radius:8px;font-size:12px;font-weight:700;
+      background:${isNow?col:'#2B3548'};color:${isNow?'#141922':'#93A1B8'};border:${isNow?'none':'1px solid #39465E'}">${label}</div>`);
+  }
+  const dlNow = ms.phase==='Deload';
+  cells.push(`<div style="flex:1;text-align:center;padding:8px 0;border-radius:8px;font-size:12px;font-weight:700;
+    background:${dlNow?C.jog:'#2B3548'};color:${dlNow?'#141922':'#93A1B8'};border:${dlNow?'none':'1px dashed #39465E'}">Del</div>`);
+
+  return card(`
+    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px">
+      <div class="display" style="font-size:20px;font-weight:700">Mesozyklus · ${ms.phase}</div>
+      ${pill('Woche '+Math.min(ms.trainWeek,ms.wt+1)+' · Einh. '+ms.sessionInWeek+'/'+ms.spw, ms.color)}
+    </div>
+    <div class="row" style="gap:5px;margin-bottom:10px">${cells.join('')}</div>
+    <div style="font-size:13px;line-height:1.5;color:${ms.color}">${ms.note}</div>
+    <div class="row" style="margin-top:10px">
+      ${ms.phase==='Deload'
+        ? btn('Neuen Zyklus starten',C.ok,'meso:restart',false,true)
+        : btn('RIR-Ziel diese Phase: '+ms.rir,ms.color,'noop',true,true)}
+      ${btn('Zyklus beenden',C.dim,'meso:stop',true,true)}
+    </div>
+  `, ms.color+'55');
+}
+
 // ---- Training Home ----
 function buildTrainingHome() {
   const fs = fatigueStatus();
@@ -391,7 +496,10 @@ function buildTrainingHome() {
       ${fs.level==='green'?`<div style="margin-top:8px">${btn('Deload manuell starten',C.dim,'deload:start',true,true)}</div>`:''}
       `,lvlColor+'55');
 
+  const mesoCard = buildMesoCard();
+
   return `
+    ${mesoCard}
     ${card(`<div class="display" style="font-size:20px;font-weight:700;margin-bottom:8px">Krafteinheit starten</div>
       <div class="row">
         ${CYCLE.map(t=>`${btn(shortLabel(t)+(nextType()===t?' · dran':''),typeColor(t),'start:'+t,false,false,'flex:1;opacity:'+(nextType()===t?1:0.5)+';padding:11px 4px')}`).join('')}
@@ -431,7 +539,7 @@ function buildLogger() {
         <div class="display" style="font-size:24px;font-weight:700">${fullLabel(s.type).toUpperCase()} · ${fmt(s.date)}</div>
         ${pill(shortLabel(s.type),typeColor(s.type))}
       </div>
-      ${s.deload?`<div style="color:${C.jog};font-size:13px;margin-top:6px">Deload: Sätze halbiert, RIR 3–4, Gewichte moderat.</div>`:''}
+      ${s.mesoPhase?`<div style="color:${C.dim};font-size:13px;margin-top:6px">Phase: <b style="color:${s.mesoPhase==='Overreach'?C.warn:s.mesoPhase==='Intro'?C.uk:s.mesoPhase==='Deload'?C.jog:C.ok}">${s.mesoPhase}</b> — Ziele in den Übungen unten beachten.</div>`:(s.deload?`<div style="color:${C.jog};font-size:13px;margin-top:6px">Deload: Sätze halbiert, RIR 3–4, Gewichte moderat.</div>`:'')}
     `,typeColor(s.type)+'66')}
 
     ${s.entries.map((ex,ei)=>{
@@ -691,15 +799,21 @@ function handleAction(action) {
   if(action.startsWith('start:')){
     const type=action.slice(6);
     const tmpl=data.templates[type]||[];
+    const ms=mesoStatus();
     const dl=activeDeload();
-    const nS=ex=>dl?Math.max(1,Math.round(ex.sets/2)):ex.sets;
+    const phaseLabel = ms.active ? ms.phase : (dl?'Deload':'');
     activeSession={
-      id:uid(), date:today(), type, deload:!!dl,
-      entries:tmpl.map(ex=>({
-        name:ex.name,
-        target:dl?`Deload: ${nS(ex)}×${ex.reps} @RIR 3-4`:`${ex.sets}×${ex.reps} @RIR ${ex.rir}`,
-        sets:Array.from({length:nS(ex)},()=>({w:'',r:'',rir:''}))
-      })),
+      id:uid(), date:today(), type, deload:!!dl, mesoPhase:phaseLabel||null,
+      entries:tmpl.map(ex=>{
+        const nSets = mesoSets(ex.sets);
+        const rir = mesoRir(ex.rir);
+        const prefix = phaseLabel ? phaseLabel+': ' : '';
+        return {
+          name:ex.name,
+          target:`${prefix}${nSets}×${ex.reps} @RIR ${rir}`,
+          sets:Array.from({length:nSets},()=>({w:'',r:'',rir:''}))
+        };
+      }),
       soreness:'', fatigue:'', note:''
     };
     render(); return;
@@ -745,6 +859,23 @@ function handleAction(action) {
   if(action==='deload:end'){
     const dl=activeDeload();
     if(dl) data.deloads=data.deloads.map(d=>d.id===dl.id?{...d,end:addDays(today(),-1)}:d);
+    saveData(); return;
+  }
+  // Mesozyklus
+  if(action==='noop'){ return; }
+  if(action==='meso:start' || action==='meso:restart'){
+    const w = +(document.getElementById('meso-weeks')?.value) || data.meso.weeksTotal || 4;
+    const spw = +(document.getElementById('meso-spw')?.value) || data.meso.sessionsPerWeek || 3;
+    data.meso = {
+      active:true,
+      startCount: data.workouts.filter(x=>isStrength(x.type)).length,
+      weeksTotal: Math.max(2, w),
+      sessionsPerWeek: Math.max(1, spw)
+    };
+    saveData(); return;
+  }
+  if(action==='meso:stop'){
+    data.meso = Object.assign({}, data.meso, {active:false});
     saveData(); return;
   }
   // Verlauf löschen
