@@ -82,16 +82,19 @@ const DEFAULT = {
     ]
   },
   workouts: [], weights: [], kcals: [], deloads: [],
+  // exNotes: persönliche Notizen pro Übungsname (Geräteeinstellungen, Sitzhöhe etc.)
+  exNotes: {},
   // meso: Mesozyklus-Steuerung. weeksTotal = Aufbauwochen (ohne Deload).
   // startCount = Anzahl Krafteinheiten zu Zyklusbeginn (Zählung in Trainingswochen).
   // sessionsPerWeek = wie viele Krafteinheiten als "eine Trainingswoche" gelten.
   meso: {active:false, startCount:0, weeksTotal:4, sessionsPerWeek:3},
-  settings: {goalMin:0.1, goalMax:0.25, goalLabel:'Lean Bulk'}
+  settings: {goalMin:0.1, goalMax:0.25, goalLabel:'Lean Bulk', startKcal:2600, currentKcalTarget:2600}
 };
 
 // ---- State ----
 let data = JSON.parse(JSON.stringify(DEFAULT));
 let activeSession = null;
+let activeExIdx = 0;   // welche Übung im Logger ist ausgeklappt/fokussiert
 let currentTab = 'training';
 let planSubTab = 'OK_A';
 let syncCfg = null;
@@ -114,6 +117,7 @@ function migrate(raw) {
   d.kcals = raw.kcals||[];
   d.deloads = raw.deloads||[];
   d.meso = Object.assign({}, DEFAULT.meso, raw.meso||{});
+  d.exNotes = raw.exNotes || {};
   let t = raw.templates||{};
   if(t.OK && !t.OK_A) t = {OK_A:t.OK, OK_B:DEFAULT.templates.OK_B, UK:t.UK};
   d.templates = {
@@ -140,6 +144,14 @@ function saveData() {
   showSave('Gespeichert ✓');
   if(syncCfg) ghPush().catch(()=>showSync('Sync-Fehler — lokal gespeichert'));
   render();
+}
+
+// Wie saveData, aber ohne render() — für Feld-Blur, damit der Fokus nicht springt
+function saveDataQuiet() {
+  data.updatedAt = new Date().toISOString();
+  try { localStorage.setItem(STORAGE_KEY, JSON.stringify(data)); } catch(e){}
+  showSave('Gespeichert ✓');
+  if(syncCfg) ghPush().catch(()=>showSync('Sync-Fehler — lokal gespeichert'));
 }
 
 // ---- GitHub Sync ----
@@ -224,6 +236,66 @@ function weeklyRate(series) {
   const d=daysBetween(ref.date,last.date);
   const pct=((last.trend-ref.trend)/ref.trend)*100*(7/d);
   return {pct:Math.round(pct*100)/100,days:d,trendKg:last.trend};
+}
+
+/* ---- Wochenbasierte Auswertung (Kalorien-Regelkreis) ----
+   Gruppiert Gewicht & kcal in feste ISO-Kalenderwochen (Mo–So).
+   Vergleicht NUR abgeschlossene Wochen miteinander (kein laufender Tag).
+   Aus Ø-Gewichtsdifferenz zweier Wochen + Ø-Zufuhr → TDEE-Rückrechnung.
+   ~7700 kcal/kg als Näherung. */
+function isoWeekKey(dateStr){
+  const d=new Date(dateStr+'T00:00:00');
+  const day=(d.getDay()+6)%7;              // Mo=0
+  d.setDate(d.getDate()-day+3);            // Donnerstag der Woche
+  const firstThu=new Date(d.getFullYear(),0,4);
+  const week=1+Math.round(((d-firstThu)/86400000-3+((firstThu.getDay()+6)%7))/7);
+  return d.getFullYear()+'-W'+String(week).padStart(2,'0');
+}
+function weekStartMonday(dateStr){
+  const d=new Date(dateStr+'T00:00:00');
+  const day=(d.getDay()+6)%7;
+  d.setDate(d.getDate()-day);
+  return d.toISOString().slice(0,10);
+}
+function weeklyAggregates(){
+  // je Woche: Ø-Gewicht, Ø-kcal, Zählungen
+  const map={};
+  data.weights.forEach(w=>{
+    const k=isoWeekKey(w.date);
+    (map[k]=map[k]||{key:k,start:weekStartMonday(w.date),wSum:0,wN:0,kSum:0,kN:0});
+    map[k].wSum+=w.kg; map[k].wN++;
+  });
+  data.kcals.forEach(x=>{
+    const k=isoWeekKey(x.date);
+    (map[k]=map[k]||{key:k,start:weekStartMonday(x.date),wSum:0,wN:0,kSum:0,kN:0});
+    map[k].kSum+=x.kcal; map[k].kN++;
+  });
+  const weeks=Object.values(map).sort((a,b)=>a.start.localeCompare(b.start)).map(w=>({
+    key:w.key, start:w.start,
+    avgKg: w.wN? Math.round(w.wSum/w.wN*100)/100 : null, wN:w.wN,
+    avgKcal: w.kN? Math.round(w.kSum/w.kN) : null, kN:w.kN
+  }));
+  return weeks;
+}
+// aktuelle (laufende) Kalenderwoche als Key
+function currentWeekKey(){ return isoWeekKey(today()); }
+
+/* Auswertung des letzten ABGESCHLOSSENEN Wochenübergangs:
+   nimmt die letzten zwei Wochen, die BEIDE nicht die laufende Woche sind. */
+function weekOverWeek(){
+  const weeks=weeklyAggregates().filter(w=>w.key!==currentWeekKey() && w.avgKg!=null);
+  if(weeks.length<2) return {status:'insufficient', weeks};
+  const prev=weeks[weeks.length-2], cur=weeks[weeks.length-1];
+  const dKg=Math.round((cur.avgKg-prev.avgKg)*100)/100;   // + = zugenommen
+  // Ø-Zufuhr der späteren Woche als Referenz (die kcal, die zu dieser Gewichtsänderung führten)
+  const inKcal = cur.avgKcal!=null ? cur.avgKcal : prev.avgKcal;
+  let tdee=null;
+  if(inKcal!=null){
+    const dailyBalance=(dKg*7700)/7;    // + = Überschuss
+    tdee=Math.round(inKcal - dailyBalance);
+  }
+  const pct = prev.avgKg? Math.round((dKg/prev.avgKg)*100*100)/100 : null;
+  return {status:'ok', prev, cur, dKg, pct, inKcal, tdee, weeks};
 }
 
 // ---- Letzte Leistung ----
@@ -544,6 +616,31 @@ function buildLogger() {
 
     ${s.entries.map((ex,ei)=>{
       const prev=lastPerf(ex.name);
+      const isActive = ei===activeExIdx;
+      const noteVal = (data.exNotes && data.exNotes[ex.name]) || '';
+      // Zusammenfassung, wenn eingeklappt: was schon eingetragen ist
+      const doneSets = ex.sets.filter(ss=>ss.w||ss.r);
+      const summary = doneSets.length
+        ? doneSets.map(ss=>`${ss.w||'—'}×${ss.r||'—'}`).join(' · ')
+        : 'noch nichts eingetragen';
+
+      if(!isActive){
+        // ---- Minimierte (ausgegraute) Ansicht ----
+        return `<div class="card" data-action="focus:${ei}" style="cursor:pointer;opacity:0.55;padding:11px 14px">
+          <div style="display:flex;justify-content:space-between;align-items:center">
+            <div style="font-weight:600;font-size:14px;color:#93A1B8">${ex.name}</div>
+            <div style="font-size:12px;color:#93A1B8">${summary}</div>
+          </div>
+        </div>`;
+      }
+
+      // ---- Aktive (ausgeklappte) Ansicht ----
+      const prevSet = si => {
+        if(!prev) return '';
+        const p = prev.sets[si];
+        if(!p || (!p.w && !p.r)) return '';
+        return `Letztes Mal: ${p.w||'—'} kg × ${p.r||'—'}${p.rir!==''&&p.rir!=null?' @'+p.rir:''}`;
+      };
       return card(`
         <div style="display:flex;justify-content:space-between;align-items:center">
           <div style="font-weight:700;font-size:15px">${ex.name}</div>
@@ -552,17 +649,22 @@ function buildLogger() {
             ${btn('▼',C.dim,'move:'+ei+':1',true,true,'padding:2px 9px')}
           </div>
         </div>
-        <div class="text-dim" style="font-size:12px;margin:2px 0 8px">Ziel: ${ex.target}
-          ${prev?`<span style="color:${typeColor(s.type)};display:block">Letztes Mal (${fmt(prev.date)}): ${prev.sets.filter(ss=>ss.w||ss.r).map(ss=>ss.w+'kg×'+ss.r+(ss.rir!==''?'@'+ss.rir:'')).join('  ·  ')}</span>`:''}
-        </div>
-        <div class="grid-sets text-dim" style="font-size:12px">
+        <div class="text-dim" style="font-size:12px;margin:2px 0 8px">Ziel: ${ex.target}</div>
+        <div style="display:grid;grid-template-columns:20px 1fr 1fr 1fr;gap:6px 6px;align-items:center;font-size:12px;color:#93A1B8">
           <div></div><div style="text-align:center">kg</div><div style="text-align:center">Wdh.</div><div style="text-align:center">RIR</div>
-          ${ex.sets.map((ss,si)=>`
+          ${ex.sets.map((ss,si)=>{
+            const hint = prevSet(si);
+            return `
             <div style="font-size:13px">${si+1}</div>
             <input class="num-input" type="number" inputmode="decimal" data-set="${ei}:${si}:w" value="${ss.w}" placeholder="—" style="width:100%">
             <input class="num-input" type="number" inputmode="decimal" data-set="${ei}:${si}:r" value="${ss.r}" placeholder="—" style="width:100%">
             <input class="num-input" type="number" inputmode="decimal" data-set="${ei}:${si}:rir" value="${ss.rir}" placeholder="—" style="width:100%">
-          `).join('')}
+            ${hint?`<div style="grid-column:2 / 5;font-size:11px;color:#5C6980;margin:-2px 0 4px 2px">${hint}</div>`:'<div style="grid-column:2 / 5;height:2px"></div>'}
+          `;}).join('')}
+        </div>
+        <div style="margin-top:10px">
+          <div class="text-dim" style="font-size:12px;margin-bottom:4px">Notiz zur Übung (Geräteeinstellung, Sitzhöhe …)</div>
+          <input class="text-input" data-exnote="${ex.name}" value="${noteVal.replace(/"/g,'&quot;')}" placeholder="z. B. Sitz Stufe 4, Griff eng" style="font-size:13px">
         </div>
       `);
     }).join('')}
@@ -645,30 +747,73 @@ function buildVerlauf() {
 function buildKoerper() {
   const wS=trendSeries(data.weights,'kg');
   const kS=trendSeries(data.kcals,'kcal');
-  const rate=weeklyRate(wS);
   const {goalMin,goalMax}=data.settings;
-  let verdict='', tdeeCard='';
-  if(rate) {
-    const col=rate.pct<goalMin?C.uk:rate.pct>goalMax?C.warn:C.good;
-    const title=rate.pct<goalMin?'Trend unter Zielband':rate.pct>goalMax?'Trend über Zielband':'Im Zielband — weiter so';
-    const text=rate.pct<goalMin?`Trend ${rate.pct}%/Wo., Ziel ${goalMin}–${goalMax}%. Kalorien leicht erhöhen.`:
-      rate.pct>goalMax?`Trend +${rate.pct}%/Wo., Ziel ${goalMin}–${goalMax}%. Kalorien leicht reduzieren.`:
-      `+${rate.pct}%/Wo. liegt im Lean-Bulk-Korridor. Nichts ändern.`;
-    verdict=card(`<div style="color:${col};font-weight:700;margin-bottom:4px">${title}</div>
-      <div style="font-size:14px;line-height:1.5">${text}</div>
-      <div class="text-dim" style="font-size:11px;margin-top:6px">Berechnet über ${rate.days} Tage aus dem 7-Tage-Trendgewicht.</div>`,col+'66');
-    const recentK=data.kcals.filter(k=>daysBetween(k.date,today())<10);
-    if(recentK.length>=5){
-      const avgIn=recentK.reduce((s,k)=>s+k.kcal,0)/recentK.length;
-      const kgW=(rate.pct/100)*rate.trendKg;
-      const maint=Math.round(avgIn-(kgW*7700/7));
-      const toD=p=>Math.round(((p/100)*rate.trendKg*7700)/7);
-      tdeeCard=card(`<div style="color:${C.ok};font-weight:700;margin-bottom:4px">Erhaltungskalorien (aus deinen Daten)</div>
-        <div style="font-size:14px;line-height:1.6">Ø-Zufuhr: <b>${Math.round(avgIn)} kcal</b> · TDEE: <b>≈${maint} kcal</b><br>
-        Ziel-Zufuhr: <b>${maint+toD(goalMin)}–${maint+toD(goalMax)} kcal/Tag</b></div>
-        <div class="text-dim" style="font-size:11px;margin-top:6px">Aus Zufuhr + Gewichtstrend rückgerechnet (~7700 kcal/kg).</div>`,C.ok+'66');
-    }
+  const target = data.settings.currentKcalTarget || data.settings.startKcal || 2600;
+
+  // Wochenbasierte Auswertung (der eigentliche Regelkreis)
+  const wow = weekOverWeek();
+  const curWeekKey = currentWeekKey();
+  const aggs = weeklyAggregates();
+  const runningWeek = aggs.find(w=>w.key===curWeekKey);
+
+  // Aktuelle Woche: nur Statusanzeige, KEINE Anpassung
+  let runningCard = card(`
+    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px">
+      <div class="display" style="font-size:20px;font-weight:700">Aktuelle Woche</div>
+      ${pill('Ziel: '+target+' kcal/Tag',C.uk)}
+    </div>
+    <div style="font-size:13px;line-height:1.5">
+      ${runningWeek
+        ? `Bisher ${runningWeek.kN} kcal-Einträge (Ø ${runningWeek.avgKcal||'—'} kcal) · ${runningWeek.wN} Wiegungen (Ø ${runningWeek.avgKg||'—'} kg).`
+        : 'Noch keine Einträge diese Woche.'}
+    </div>
+    <div class="text-dim" style="font-size:12px;margin-top:6px">
+      Während der laufenden Woche wird nichts angepasst. Die Auswertung erfolgt erst, wenn die Woche abgeschlossen ist.
+    </div>`, C.uk+'44');
+
+  // Wochenabschluss-Auswertung
+  let weekEvalCard = '';
+  if(wow.status==='insufficient'){
+    weekEvalCard = card(`<div class="display" style="font-size:20px;font-weight:700;margin-bottom:4px">Wochenauswertung</div>
+      <div class="text-dim" style="font-size:13px;line-height:1.5">
+        Es braucht zwei vollständig abgeschlossene Wochen mit Wiegungen. Sobald die erste
+        volle Woche vorbei ist und die zweite läuft, vergleiche ich die Wochendurchschnitte.
+      </div>`);
+  } else {
+    const {prev,cur,dKg,pct,inKcal,tdee}=wow;
+    // Bewertung gegen Zielband (Lean Bulk: leicht positiv; bei Reko eher Halten)
+    const dir = dKg<0 ? 'Defizit' : dKg>0 ? 'Überschuss' : 'Erhalt';
+    const dirColor = dKg<0 ? C.uk : dKg>0 ? C.warn : C.good;
+    // Empfehlung fürs Halten/Reko: nahe 0 halten. Schwelle ±0,2 kg/Woche.
+    let rec, recColor;
+    if(dKg <= -0.2){ rec = `Gewicht gefallen → Defizit. Für Erhalt Kalorien erhöhen: Ziel künftig ~${tdee?tdee:target+150} kcal.`; recColor=C.uk; }
+    else if(dKg >= 0.2){ rec = `Gewicht gestiegen → Überschuss. Für Erhalt Kalorien senken: Ziel künftig ~${tdee?tdee:target-150} kcal.`; recColor=C.warn; }
+    else { rec = `Gewicht stabil (±0,2 kg) → nahe Erhalt. Ziel beibehalten: ${target} kcal.`; recColor=C.good; }
+
+    weekEvalCard = card(`
+      <div class="display" style="font-size:20px;font-weight:700;margin-bottom:8px">Wochenauswertung (abgeschlossen)</div>
+      <div style="font-size:13px;line-height:1.7">
+        <b>${prev.key.replace(/.*-W/,'KW ')}:</b> Ø ${prev.avgKg} kg · Ø ${prev.avgKcal||'—'} kcal<br>
+        <b>${cur.key.replace(/.*-W/,'KW ')}:</b> Ø ${cur.avgKg} kg · Ø ${cur.avgKcal||'—'} kcal
+      </div>
+      <div class="row" style="margin:8px 0">
+        ${pill((dKg>0?'+':'')+dKg+' kg/Woche',dirColor)}
+        ${pct!=null?pill((pct>0?'+':'')+pct+' %',dirColor):''}
+        ${pill(dir,dirColor)}
+      </div>
+      ${tdee?`<div style="font-size:14px;line-height:1.6">
+        Bei Ø ${inKcal} kcal Zufuhr und dieser Gewichtsänderung liegt dein geschätzter
+        <b>Erhaltungsbedarf (TDEE) bei ≈ ${tdee} kcal/Tag</b>.</div>`:''}
+      <div style="color:${recColor};font-size:14px;line-height:1.5;margin-top:8px"><b>Empfehlung:</b> ${rec}</div>
+      <div class="row" style="margin-top:10px">
+        ${tdee?btn('Ziel auf '+tdee+' kcal setzen',C.ok,'kcal:set:'+tdee,false,true):''}
+        ${btn('Ziel manuell anpassen',C.dim,'kcal:manual',true,true)}
+      </div>
+      <div class="text-dim" style="font-size:11px;margin-top:8px">
+        Vergleich der Wochendurchschnitte, nicht einzelner Tage. TDEE-Rückrechnung mit ~7700 kcal/kg (Näherung).
+      </div>`, recColor+'55');
   }
+
   const wChart=wS.length?svgChart({labels:wS.map(p=>fmt(p.date)),lines:[{name:'Gewicht',color:C.dim,width:1,values:wS.map(p=>p.value)},{name:'Trend',color:C.ok,width:2.5,dots:false,values:wS.map(p=>p.trend)}]}):'<p class="text-dim" style="font-size:14px">Noch keine Wiegungen.</p>';
   const kChart=kS.length?svgChart({labels:kS.map(p=>fmt(p.date)),lines:[{name:'kcal',color:C.dim,width:1,values:kS.map(p=>p.value)},{name:'Ø 7 Tage',color:C.uk,width:2.5,dots:false,values:kS.map(p=>p.trend)}]}):'<p class="text-dim" style="font-size:14px">Noch keine kcal-Einträge.</p>';
 
@@ -683,9 +828,11 @@ function buildKoerper() {
         ${numInput('entry-kcal','','kcal','90px')}
         ${btn('KCAL speichern',C.uk,'save:kcal',false,false,'flex:1')}
       </div>
-      <div class="text-dim" style="font-size:12px;margin-top:8px">Gewicht: täglich morgens nüchtern. KCAL: Tagessumme am Abend.</div>`)}
-    ${verdict}${tdeeCard}
-    ${card(`<div class="display" style="font-size:20px;font-weight:700;margin-bottom:8px">Gewicht & 7-Tage-Trend</div>${wChart}`)}
+      <div class="text-dim" style="font-size:12px;margin-top:8px">Gewicht: täglich morgens nüchtern. KCAL: Tagessumme am Abend. Tagesziel aktuell ${target} kcal.</div>`)}
+    ${runningCard}
+    ${weekEvalCard}
+    ${card(`<div class="display" style="font-size:20px;font-weight:700;margin-bottom:8px">Gewicht & 7-Tage-Trend</div>${wChart}
+      <div class="text-dim" style="font-size:11px;margin-top:6px">Zur Visualisierung. Die Kalorien-Steuerung nutzt den Wochendurchschnitt oben, nicht diesen gleitenden Trend.</div>`)}
     ${card(`<div class="display" style="font-size:20px;font-weight:700;margin-bottom:8px">KCAL-Zufuhr</div>${kChart}`)}
   `;
 }
@@ -774,6 +921,15 @@ function attachListeners() {
   });
   const noteEl=document.getElementById('note');
   if(noteEl) noteEl.addEventListener('input',e=>activeSession.note=e.target.value);
+  // Logger: Übungs-Notizen (Geräteeinstellungen etc.) — in exNotes, persistiert bei blur
+  document.querySelectorAll('[data-exnote]').forEach(el=>{
+    el.addEventListener('input',e=>{
+      const name=e.target.dataset.exnote;
+      if(!data.exNotes) data.exNotes={};
+      data.exNotes[name]=e.target.value;
+    });
+    el.addEventListener('blur',()=>{ saveDataQuiet(); });
+  });
   // Plan: Vorlagen-Felder
   document.querySelectorAll('[data-tmpl-name]').forEach(el=>el.addEventListener('input',e=>data.templates[planSubTab][+e.target.dataset.tmplName].name=e.target.value));
   document.querySelectorAll('[data-tmpl-sets]').forEach(el=>el.addEventListener('input',e=>data.templates[planSubTab][+e.target.dataset.tmplSets].sets=Math.max(1,+e.target.value||1)));
@@ -816,6 +972,7 @@ function handleAction(action) {
       }),
       soreness:'', fatigue:'', note:''
     };
+    activeExIdx = 0;
     render(); return;
   }
   // Logger
@@ -827,11 +984,16 @@ function handleAction(action) {
   }
   if(action==='session:cancel'){ activeSession=null; render(); return; }
   // Übungen verschieben im Logger
+  if(action.startsWith('focus:')){
+    activeExIdx = +action.split(':')[1];
+    render(); return;
+  }
   if(action.startsWith('move:')){
     const [,ei,dir]=action.split(':');
     const i=+ei, j=i+(+dir);
     if(j>=0&&j<activeSession.entries.length){
       [activeSession.entries[i],activeSession.entries[j]]=[activeSession.entries[j],activeSession.entries[i]];
+      if(activeExIdx===i) activeExIdx=j; else if(activeExIdx===j) activeExIdx=i;
     }
     render(); return;
   }
@@ -898,6 +1060,17 @@ function handleAction(action) {
     if(!kcal||isNaN(+kcal)) return;
     data.kcals=[...data.kcals.filter(k=>k.date!==date),{date,kcal:+kcal}];
     saveData(); return;
+  }
+  if(action.startsWith('kcal:set:')){
+    const v=+action.split(':')[2];
+    if(v>0){ data.settings.currentKcalTarget=v; saveData(); }
+    return;
+  }
+  if(action==='kcal:manual'){
+    const cur=data.settings.currentKcalTarget||data.settings.startKcal||2600;
+    const v=prompt('Neues Tagesziel in kcal:', cur);
+    if(v!=null && !isNaN(+v) && +v>0){ data.settings.currentKcalTarget=+v; saveData(); }
+    return;
   }
   // Plan Sub-Tabs
   if(action.startsWith('plantab:')){ planSubTab=action.slice(8); render(); return; }
